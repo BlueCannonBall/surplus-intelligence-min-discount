@@ -1,10 +1,10 @@
 id = "surplus-intelligence-min-discount"
 name = "Surplus Intelligence Minimum Discount"
-version = "1.0.0"
+version = "1.2.1"
 contract = "1.22"
-description = "Set the minimum discount for Surplus Intelligence requests."
+description = "Set the Surplus Intelligence minimum discount per model."
 entry = "init.js"
 capabilities = ["server-rpc"]
 
 [[stores]]
-name = "minDiscountPct"
+name = "minDiscountByModel"

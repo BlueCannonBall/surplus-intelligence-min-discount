@@ -2,12 +2,39 @@ const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
 
 const RPC_ID = "surplus-intelligence-min-discount";
-const PAGE_ID = "surplus-intelligence";
-const ROW_ID = "surplus-intelligence-min-discount";
 const QUICK_VALUES = [0, 50, 75, 90, 100];
 
 function normalize(value) {
     return Number.isInteger(value) && value >= 0 && value <= 100 ? value : 0;
+}
+
+function trimNumber(value) {
+    return String(Math.round(value * 100) / 100);
+}
+
+function multiplierText(value) {
+    if (!Number.isFinite(value) || value <= 0) return "";
+    if (value >= 100) return "free";
+    return `${trimNumber(100 / (100 - value))}x cheaper`;
+}
+
+function formatSetting(value) {
+    if (value <= 0) return "Off";
+    if (value >= 100) return "100% (free)";
+    return `${value}% (${multiplierText(value)})`;
+}
+
+function isSurplusModel(model) {
+    return Boolean(
+        model &&
+            model.providerId === "llm-budget" &&
+            typeof model.modelId === "string" &&
+            model.modelId.startsWith("surplus-intelligence/"),
+    );
+}
+
+function modelKeyOf(model) {
+    return `${model.providerId}/${model.modelId}`;
 }
 
 function rpcValue(res) {
@@ -30,16 +57,37 @@ module.exports = plugin.defineWindow((ctx) => {
     const Store = ctx.GetService("Store");
     const Toast = ctx.GetService("Toast");
     const Composer = ctx.GetService("Composer");
+    const App = ctx.GetService("App");
 
-    const minDiscount = Store.Value("minDiscountPct", 0);
+    const storedValues = Store.Value("minDiscountByModel", {});
     const changed = ctx.CreateSignal();
-    let dragValue = null;
-    let saving = false;
-    let error = "";
+    const dragValues = new Map();
+    const savingModels = new Set();
+    const errors = new Map();
+    const shortfalls = new Map();
+    const shortfallToasts = new Map();
+    const loadedModels = new Set();
+    const loadingModels = new Set();
     let pill = null;
 
-    function currentValue() {
-        return dragValue ?? normalize(minDiscount.Get());
+    function storedMap() {
+        const raw = storedValues.Get();
+        return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    }
+
+    function storedValue(key) {
+        return normalize(storedMap()[key]);
+    }
+
+    function setStoredValue(key, value) {
+        const next = Object.assign({}, storedMap());
+        next[key] = value;
+        storedValues.Set(next);
+    }
+
+    function currentValue(key) {
+        if (dragValues.has(key)) return normalize(dragValues.get(key));
+        return storedValue(key);
     }
 
     function notify() {
@@ -47,59 +95,90 @@ module.exports = plugin.defineWindow((ctx) => {
         if (pill) pill.Refresh();
     }
 
-    async function syncFromServer() {
-        if (!Server.IsLive()) {
-            error = "OpenCode server is offline";
-            notify();
-            return;
-        }
+    function currentModel() {
         try {
-            const res = await Server.RpcAsync(RPC_ID, "get", {});
-            const value = rpcValue(res);
-            if (value !== undefined) {
-                minDiscount.Set(value);
-                error = "";
-            } else {
-                error = rpcError(res);
-            }
-        } catch (e) {
-            error = String(e && e.message ? e.message : e);
+            return Composer.Model();
+        } catch {
+            return null;
         }
-        notify();
     }
 
-    async function setValue(raw) {
+    function modelName(model) {
+        if (model.name) return model.name;
+        return model.modelId ? model.modelId.replace(/^surplus-intelligence\//, "") : "";
+    }
+
+    function dismissShortfallToast(key) {
+        const handle = shortfallToasts.get(key);
+        if (handle) {
+            handle.Dismiss();
+            shortfallToasts.delete(key);
+        }
+    }
+
+    function ensureLoaded(providerID, modelID) {
+        const key = `${providerID}/${modelID}`;
+        if (!providerID || !modelID || loadedModels.has(key) || loadingModels.has(key)) return;
+        if (!Server.IsLive()) return;
+        loadingModels.add(key);
+        task.spawn(async () => {
+            try {
+                const res = await Server.RpcAsync(RPC_ID, "get", { providerID, modelID });
+                const value = rpcValue(res);
+                if (value !== undefined) {
+                    setStoredValue(key, value);
+                    errors.delete(key);
+                } else {
+                    errors.set(key, rpcError(res));
+                }
+                loadedModels.add(key);
+            } catch (e) {
+                errors.set(key, String(e && e.message ? e.message : e));
+                loadedModels.add(key);
+            } finally {
+                loadingModels.delete(key);
+                notify();
+            }
+        });
+    }
+
+    async function setValue(providerID, modelID, raw) {
+        const key = `${providerID}/${modelID}`;
         const value = normalize(raw);
-        const previous = normalize(minDiscount.Get());
-        if (value === previous) {
-            error = "";
+        const previous = storedValue(key);
+        if (value === previous && loadedModels.has(key)) {
+            errors.delete(key);
             notify();
             return;
         }
-        if (saving) return;
-        saving = true;
-        error = "";
-        minDiscount.Set(value);
+        if (savingModels.has(key)) return;
+        savingModels.add(key);
+        errors.delete(key);
+        shortfalls.delete(key);
+        dismissShortfallToast(key);
+        setStoredValue(key, value);
         notify();
         try {
-            if (!Server.IsLive()) {
-                throw new Error("OpenCode server is offline");
-            }
-            const res = await Server.RpcAsync(RPC_ID, "set", { value });
+            if (!Server.IsLive()) throw new Error("OpenCode server is offline");
+            const res = await Server.RpcAsync(RPC_ID, "set", { providerID, modelID, value });
             const saved = rpcValue(res);
             if (saved === value) {
-                minDiscount.Set(saved);
+                setStoredValue(key, saved);
+                loadedModels.add(key);
+                errors.delete(key);
             } else {
-                minDiscount.Set(previous);
-                error = rpcError(res);
-                Toast.Error("Minimum discount not saved", error);
+                setStoredValue(key, previous);
+                const message = rpcError(res);
+                errors.set(key, message);
+                Toast.Error("Minimum discount not saved", message);
             }
         } catch (e) {
-            minDiscount.Set(previous);
-            error = String(e && e.message ? e.message : e);
-            Toast.Error("Minimum discount not saved", error);
+            setStoredValue(key, previous);
+            const message = String(e && e.message ? e.message : e);
+            errors.set(key, message);
+            Toast.Error("Minimum discount not saved", message);
         } finally {
-            saving = false;
+            savingModels.delete(key);
             notify();
         }
     }
@@ -108,13 +187,18 @@ module.exports = plugin.defineWindow((ctx) => {
         return value > 0 ? `${value}%` : "Off";
     }
 
-    function settingsDescription(value) {
-        return value > 0
-            ? `Require Surplus offers to be at least ${value}% below list price.`
-            : "Off. No minimum discount is sent with requests.";
+    function valueDetail(value) {
+        if (value <= 0) return "";
+        if (value >= 100) return "free";
+        return multiplierText(value);
     }
 
-    function renderSlider(key, value, width) {
+    function pillLabel(value) {
+        return value > 0 ? `Minimum discount: ${formatSetting(value)}` : "Minimum discount: off";
+    }
+
+    function renderSlider(key, model, value, width) {
+        const modelKey = modelKeyOf(model);
         return ui.slider({
             key,
             w: width,
@@ -122,36 +206,39 @@ module.exports = plugin.defineWindow((ctx) => {
             max: 100,
             step: 1,
             value,
-            disabled: saving,
+            disabled: savingModels.has(modelKey),
             onChange(event) {
                 const next = event.numberValue;
                 if (typeof next !== "number") return;
                 if (!event.committed) {
-                    dragValue = next;
+                    dragValues.set(modelKey, next);
                     changed.Fire();
                     return;
                 }
-                dragValue = null;
-                task.spawn(() => setValue(next));
+                dragValues.delete(modelKey);
+                task.spawn(() => setValue(model.providerId, model.modelId, next));
             },
         });
     }
 
-    function renderPresets(key, value) {
+    function renderPresets(key, model, value) {
+        const modelKey = modelKeyOf(model);
         return ui.row({ key, w: "full", gap: 6 }, QUICK_VALUES.map((pct) => ui.button({
             key: `${key}-${pct}`,
             text: pct === 0 ? "Off" : `${pct}%`,
+            help: pct === 0 ? "Turn off the minimum discount" : `${pct}% = ${multiplierText(pct)}`,
             size: "small",
             grow: 1,
             variant: value === pct ? "primary" : "outline",
             pressed: value === pct,
-            disabled: saving,
-            onPress: () => task.spawn(() => setValue(pct)),
+            disabled: savingModels.has(modelKey),
+            onPress: () => task.spawn(() => setValue(model.providerId, model.modelId, pct)),
         })));
     }
 
-    function renderError(key, size) {
-        if (!error) return null;
+    function renderError(key, modelKey, size) {
+        const message = errors.get(modelKey) || (!Server.IsLive() ? "OpenCode server is offline" : "");
+        if (!message) return null;
         return ui.frame({
             key,
             w: "full",
@@ -166,78 +253,135 @@ module.exports = plugin.defineWindow((ctx) => {
             borderWidth: 1,
         }, [
             ui.icon("circle-exclamation", { size: 14, color: "status-danger", shrink: true }),
-            ui.text(error, { size, color: "status-danger-strong", wrap: true, grow: 1 }),
+            ui.text(message, { size, color: "status-danger-strong", wrap: true, grow: 1 }),
         ]);
     }
 
-    minDiscount.Changed.Connect(() => notify());
+    function renderShortfall(key, modelKey, providerID, modelID, size) {
+        const entry = shortfalls.get(modelKey);
+        if (!entry) return null;
+        const suggested = Number.isInteger(entry.suggested_value) && entry.suggested_value >= 0 && entry.suggested_value <= 100
+            ? entry.suggested_value
+            : null;
+        const actionText = suggested === null ? null : suggested <= 0 ? "Turn off" : `Use ${suggested}%`;
+        return ui.frame({
+            key,
+            w: "full",
+            direction: "col",
+            gap: 8,
+            px: 12,
+            py: 8,
+            radius: 8,
+            fill: "status-danger-bg",
+            border: "status-danger",
+            borderWidth: 1,
+        }, [
+            ui.row({ key: `${key}-row`, w: "full", align: "start", gap: 8 }, [
+                ui.icon("circle-exclamation", { size: 14, color: "status-danger", shrink: true }),
+                ui.text(entry.hint || "No Surplus offers met the minimum discount.", {
+                    size,
+                    color: "status-danger-strong",
+                    wrap: true,
+                    grow: 1,
+                }),
+            ]),
+            actionText === null ? null : ui.row({ key: `${key}-actions`, w: "full", justify: "start" }, [
+                ui.button({
+                    key: `${key}-apply`,
+                    text: actionText,
+                    size: "small",
+                    variant: "outline",
+                    disabled: savingModels.has(modelKey),
+                    onPress: () => task.spawn(() => setValue(providerID, modelID, suggested)),
+                }),
+            ]),
+        ]);
+    }
+
+    storedValues.Changed.Connect(() => notify());
 
     Server.Connected.Connect((connected) => {
-        if (connected) task.spawn(syncFromServer);
+        if (connected) {
+            loadedModels.clear();
+            loadingModels.clear();
+            errors.clear();
+            const model = currentModel();
+            if (isSurplusModel(model)) ensureLoaded(model.providerId, model.modelId);
+        }
+        notify();
     });
 
-    Server.OnEvent("rpc.surplus-intelligence-min-discount.changed").Connect((event) => {
-        const value = event && event.data ? event.data.value : undefined;
-        if (Number.isInteger(value) && value >= 0 && value <= 100) {
-            if (normalize(minDiscount.Get()) !== value) minDiscount.Set(value);
+    Server.OnEvent(`rpc.${RPC_ID}.changed`).Connect((event) => {
+        const data = event && event.data ? event.data : {};
+        const providerID = data.providerID;
+        const modelID = data.modelID;
+        const value = data.value;
+        if (providerID && modelID && Number.isInteger(value) && value >= 0 && value <= 100) {
+            const key = `${providerID}/${modelID}`;
+            if (storedValue(key) !== value) {
+                setStoredValue(key, value);
+                shortfalls.delete(key);
+                dismissShortfallToast(key);
+            }
+            loadedModels.add(key);
+            notify();
         }
     });
 
-    ctx.AddSettingsPage({
-        id: PAGE_ID,
-        title: "Surplus Intelligence",
-        description: "Minimum discount for Surplus Intelligence requests.",
-        icon: "sliders",
-        entries: [
-            {
-                id: ROW_ID,
-                title: "Minimum discount",
-                description: "Minimum discount for Surplus Intelligence requests.",
-                keywords: "surplus intelligence minimum discount min routing header",
-            },
-        ],
-        render(view) {
-            return view.Memo("page", `${minDiscount.Version()}:${changed.Version()}`, () => {
-                const value = currentValue();
-                return ui.col({ key: "surplus-intelligence-page", w: "full", gap: 12 }, [
-                    ui.settingsList({ key: "surplus-intelligence-settings" }, [
-                        ui.settingsRow({
-                            key: "surplus-intelligence-min-discount-row",
-                            id: ROW_ID,
-                            title: "Minimum discount",
-                            description: settingsDescription(value),
-                        }, renderSlider("surplus-intelligence-min-discount-slider", value, 320)),
-                    ]),
-                    renderError("surplus-intelligence-min-discount-error", 13),
-                    ui.text("0 turns this off. A minimum discount on your Surplus API key still applies.", {
-                        key: "surplus-intelligence-min-discount-note",
-                        size: 13,
-                        color: "text-weak",
-                        wrap: true,
-                    }),
-                ]);
-            });
-        },
+    Server.OnEvent(`rpc.${RPC_ID}.shortfall`).Connect((event) => {
+        const data = event && event.data ? event.data : null;
+        if (!data || !data.providerID || !data.modelID) return;
+        const key = `${data.providerID}/${data.modelID}`;
+        shortfalls.set(key, data);
+        const suggested = Number.isInteger(data.suggested_value) && data.suggested_value >= 0 && data.suggested_value <= 100
+            ? data.suggested_value
+            : null;
+        const spec = {
+            title: "Minimum discount not met",
+            description: data.hint || "No Surplus offers met the minimum discount.",
+            variant: "error",
+            duration: 15,
+            actions: suggested === null ? undefined : [{
+                label: suggested <= 0 ? "Turn off" : `Set to ${suggested}%`,
+                variant: "primary",
+                run: () => task.spawn(() => setValue(data.providerID, data.modelID, suggested)),
+            }],
+        };
+        const handle = shortfallToasts.get(key);
+        if (handle) handle.Update(spec);
+        else shortfallToasts.set(key, Toast.Show(spec));
+        notify();
+    });
+
+    App.RouteChanged.Connect(() => {
+        const model = currentModel();
+        if (isSurplusModel(model)) ensureLoaded(model.providerId, model.modelId);
+        notify();
     });
 
     pill = ctx.AddComposerPill({
         id: "min-discount",
         order: 20,
-        show() {
-            const model = Composer.Model();
-            if (!model || model.providerId !== "llm-budget" || !model.modelId.startsWith("surplus-intelligence/")) {
-                return null;
-            }
-            const value = normalize(minDiscount.Get());
+        show(props) {
+            const model = currentModel();
+            if (!isSurplusModel(model)) return null;
+            const modelKey = modelKeyOf(model);
+            ensureLoaded(model.providerId, model.modelId);
+            const value = currentValue(modelKey);
             return {
-                label: value > 0 ? `Minimum discount: ${value}%` : "Minimum discount: off",
+                label: pillLabel(value),
                 tone: value > 0 ? "accent" : undefined,
-                title: "Surplus Intelligence minimum discount",
+                title: `Surplus Intelligence minimum discount for ${modelName(model)}`,
             };
         },
-        renderMenu(view) {
-            return view.Memo("menu", `${minDiscount.Version()}:${changed.Version()}`, () => {
-                const value = currentValue();
+        renderMenu(view, props) {
+            const model = currentModel();
+            if (!isSurplusModel(model)) return null;
+            const modelKey = modelKeyOf(model);
+            ensureLoaded(model.providerId, model.modelId);
+            return view.Memo("menu", `${storedValues.Version()}:${changed.Version()}:${modelKey}`, () => {
+                const value = currentValue(modelKey);
+                const detail = valueDetail(value);
                 return ui.col({ key: "surplus-intelligence-menu", w: "full", gap: 12, pad: 14 }, [
                     ui.row({ key: "surplus-intelligence-menu-head", w: "full", align: "center", gap: 12 }, [
                         ui.col({ key: "surplus-intelligence-menu-copy", gap: 2, shrink: true, grow: 1 }, [
@@ -254,22 +398,37 @@ module.exports = plugin.defineWindow((ctx) => {
                                 wrap: true,
                             }),
                         ]),
-                        ui.metric({
-                            key: "surplus-intelligence-menu-value",
-                            value,
-                            text: valueText(value),
-                            size: 22,
-                            weight: "semibold",
-                            color: value > 0 ? "text-strong" : "text-weak",
-                            lineHeight: 24,
-                            animate: false,
-                            shrink: true,
-                        }),
+                        ui.col({ key: "surplus-intelligence-menu-value-col", align: "end", gap: 0, shrink: true }, [
+                            ui.metric({
+                                key: "surplus-intelligence-menu-value",
+                                value,
+                                text: valueText(value),
+                                size: 22,
+                                weight: "semibold",
+                                color: value > 0 ? "text-strong" : "text-weak",
+                                lineHeight: 24,
+                                animate: false,
+                                shrink: true,
+                            }),
+                            detail ? ui.text(detail, {
+                                key: "surplus-intelligence-menu-detail",
+                                size: 11,
+                                color: "text-weak",
+                                wrap: false,
+                            }) : null,
+                        ]),
                     ]),
-                    renderSlider("surplus-intelligence-menu-slider", value, "full"),
-                    renderPresets("surplus-intelligence-menu-presets", value),
-                    renderError("surplus-intelligence-menu-error", 12),
-                    ui.text("0 turns this off. A minimum discount on your Surplus API key still applies.", {
+                    renderSlider("surplus-intelligence-menu-slider", model, value, "full"),
+                    renderPresets("surplus-intelligence-menu-presets", model, value),
+                    renderShortfall(
+                        "surplus-intelligence-menu-shortfall",
+                        modelKey,
+                        model.providerId,
+                        model.modelId,
+                        12,
+                    ),
+                    renderError("surplus-intelligence-menu-error", modelKey, 12),
+                    ui.text("Applies to this model only. 0 turns this off; a minimum discount on your Surplus API key still applies.", {
                         key: "surplus-intelligence-menu-note",
                         size: 11,
                         color: "text-weaker",
@@ -281,8 +440,11 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     Composer.PickerChanged.Connect(() => {
+        const model = currentModel();
+        if (isSurplusModel(model)) ensureLoaded(model.providerId, model.modelId);
         if (pill) pill.Refresh();
     });
 
-    task.spawn(syncFromServer);
+    const initialModel = currentModel();
+    if (isSurplusModel(initialModel)) ensureLoaded(initialModel.providerId, initialModel.modelId);
 });

@@ -1,9 +1,12 @@
 {
   "name": "surplus-intelligence-min-discount",
-  "version": "1.0.0",
+  "version": "1.2.1",
   "private": true,
   "type": "module",
-  "description": "Set the minimum discount for Surplus Intelligence requests.",
+  "description": "Set the Surplus Intelligence minimum discount per model.",
+  "scripts": {
+    "test": "node --test"
+  },
   "exports": {
     ".": "./src/index.js",
     "./rpc": "./src/rpc.js",

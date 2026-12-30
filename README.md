@@ -4,13 +4,14 @@ OpenCode plugin for setting the minimum discount sent with Surplus Intelligence 
 
 ## Features
 
-- Settings page in OpenCode Desktop
 - Composer pill and popover for `llm-budget` models whose model ID starts with `surplus-intelligence/`
 - `/surplus-min <0-100>` slash command (`0` or `off` turns it off)
-- One global value shared across workspaces
+- One value per model, remembered like model effort and stored on the OpenCode server, so the slash command and request hook work in the mobile app too
+- Shows the discount both as a percentage and as a multiplier (`80%` is `5x cheaper`)
+- When Surplus refuses a request for `minimum_discount_not_met`, the error explains the best available discount and what to lower, and Desktop offers to apply the suggested value
 - When off, no `X-Min-Discount` header is sent
 
-The value is stored on the OpenCode server in plugin storage, so the slash command and request hook work in the mobile app too. The Desktop GUI can be approved and used when the app is unlocked.
+The Desktop GUI can be approved and used when the app is unlocked.
 
 ## Install
 
@@ -25,15 +26,13 @@ The `llm-budget` provider in your OpenCode config must point to a proxy that for
 
 ## Usage
 
-- Set the value from the Settings page or the composer popover.
-- Or run `/surplus-min 85` to require at least 85% off.
-- Run `/surplus-min off` or `/surplus-min 0` to turn the header off.
-- Run `/surplus-min` with no argument to see the current value.
+- Set the value for a model from the composer popover while that model is selected.
+- Or run `/surplus-min 85` in a session using a Surplus model to require at least 85% off (6.67x cheaper) for that model.
+- Run `/surplus-min off` or `/surplus-min 0` to turn the header off for that model.
+- Run `/surplus-min` with no argument to see the current model's value.
 
-The request header is only added for models under the `llm-budget` provider whose model ID starts with `surplus-intelligence/`. Surplus applies the strictest minimum discount across the URL, header, and API key, so this plugin cannot lower a higher minimum set on the key.
+The request header is only added for `surplus-intelligence/` models under the `llm-budget` provider. Surplus applies the strictest minimum discount across the URL, header, and API key, so this plugin cannot lower a higher minimum set on the key.
 
 ## Screenshots
-
-![Settings page](screenshots/surplus-settings.png)
 
 ![Composer popover](screenshots/surplus-composer-popover.png)
