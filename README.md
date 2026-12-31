@@ -5,7 +5,7 @@ OpenCode plugin for setting the minimum discount sent with Surplus Intelligence 
 ## Features
 
 - Composer pill and popover for `llm-budget` models whose model ID starts with `surplus-intelligence/`
-- `/surplus-min <0-100>` slash command (`0` or `off` turns it off)
+- `/surplus-min` slash command: with no argument it opens a picker with presets and a custom value, so it works on mobile; `/surplus-min <0-100>` sets a value directly (`0` or `off` turns it off)
 - One value per model, remembered like model effort and stored on the OpenCode server, so the slash command and request hook work in the mobile app too
 - Shows the discount both as a percentage and as a multiplier (`80%` is `5x cheaper`)
 - When Surplus refuses a request for `minimum_discount_not_met`, the error explains the best available discount and what to lower, and Desktop offers to apply the suggested value
@@ -29,7 +29,7 @@ The `llm-budget` provider in your OpenCode config must point to a proxy that for
 - Set the value for a model from the composer popover while that model is selected.
 - Or run `/surplus-min 85` in a session using a Surplus model to require at least 85% off (6.67x cheaper) for that model.
 - Run `/surplus-min off` or `/surplus-min 0` to turn the header off for that model.
-- Run `/surplus-min` with no argument to see the current model's value.
+- Run `/surplus-min` with no argument to open a picker showing the current model's value and presets (`0`, `50`, `75`, `90`, `100`) plus a custom value. This uses OpenCode's form UI, so it works in the mobile app and web app too.
 
 The request header is only added for `surplus-intelligence/` models under the `llm-budget` provider. Surplus applies the strictest minimum discount across the URL, header, and API key, so this plugin cannot lower a higher minimum set on the key.
 

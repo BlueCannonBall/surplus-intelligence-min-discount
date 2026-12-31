@@ -3,6 +3,9 @@ import { MinDiscountRpc } from "./rpc.js";
 import { formatSetting, normalizePercent, rewriteMinimumDiscountError } from "./format.js";
 
 const STORAGE_PREFIX = "min_discount_pct:";
+const CHOICE_VALUES = [0, 50, 75, 90, 100];
+const FORM_VALUE_KEY = "value";
+const FORM_VALUE_PATTERN = "^\\s*(?:(?:100|[0-9]{1,2})%?|[oO][fF][fF])\\s*$";
 
 function storageKey(providerID, modelID) {
     return `${STORAGE_PREFIX}${providerID}/${modelID}`;
@@ -56,6 +59,8 @@ export default Plugin.define({
     id: "surplus-intelligence-min-discount",
     async setup(ctx) {
         let registration;
+        const pendingForms = new Map();
+        const eventController = new AbortController();
 
         async function readValue(providerID, modelID) {
             const stored = await ctx.storage.get(storageKey(providerID, modelID));
@@ -72,6 +77,73 @@ export default Plugin.define({
             return value;
         }
 
+        function discountChoices(current) {
+            const values = CHOICE_VALUES.includes(current) ? CHOICE_VALUES : [current, ...CHOICE_VALUES];
+            return values.map((pct) => ({
+                value: String(pct),
+                label: pct === 0 ? "Off" : formatSetting(pct),
+            }));
+        }
+
+        function watchForms() {
+            void (async () => {
+                try {
+                    for await (const event of ctx.event.subscribe({
+                        types: ["form.replied", "form.cancelled"],
+                        signal: eventController.signal,
+                    })) {
+                        const data = event && event.data;
+                        const formID = data && data.id;
+                        if (!formID) continue;
+                        const pending = pendingForms.get(formID);
+                        if (!pending) continue;
+                        pendingForms.delete(formID);
+                        if (event.type !== "form.replied") continue;
+                        const answer = data.answer && data.answer[FORM_VALUE_KEY];
+                        if (answer === undefined || answer === null) continue;
+                        const value = parse_command_value(String(answer));
+                        if (value !== undefined) {
+                            await applyValue(pending.providerID, pending.modelID, value);
+                        }
+                    }
+                } catch (error) {
+                    if (!eventController.signal.aborted) {
+                        console.error("minimum-discount form listener failed", error);
+                    }
+                }
+            })();
+        }
+
+        async function openDiscountForm(sessionID, model) {
+            const current = await readValue(model.providerID, model.id);
+            const form = await ctx.session.form.create({
+                sessionID,
+                title: "Minimum discount",
+                fields: [
+                    {
+                        key: FORM_VALUE_KEY,
+                        type: "string",
+                        title: modelLabel(model),
+                        description: `Current: ${current > 0 ? formatSetting(current) : "off"}. Choose a preset or type 0-100 (off turns it off).`,
+                        required: true,
+                        default: String(current),
+                        options: discountChoices(current),
+                        custom: true,
+                        placeholder: "Type 0-100 or off",
+                        pattern: FORM_VALUE_PATTERN,
+                    },
+                ],
+            });
+            const formID = form && (form.id || (form.data && form.data.id));
+            if (!formID) throw new Error("Could not open the minimum discount picker.");
+            pendingForms.set(formID, {
+                providerID: model.providerID,
+                modelID: model.id,
+            });
+        }
+
+        watchForms();
+
         registration = await ctx.rpc.register(MinDiscountRpc, {
             get: async (input) => ({ value: await readValue(input.providerID, input.modelID) }),
             set: async (input) => ({
@@ -82,7 +154,7 @@ export default Plugin.define({
         await ctx.command.transform((editor) => {
             editor.add({
                 name: "surplus-min",
-                description: "Set the minimum discount for the current model (0-100, or off)",
+                description: "Choose or set the minimum discount for the current model (0-100, or off)",
                 execute: async ({ sessionID, prompt }) => {
                     const model = await resolveSessionModel(ctx, sessionID);
                     if (!model) {
@@ -93,10 +165,8 @@ export default Plugin.define({
                     }
                     const trimmed = prompt.text.trim();
                     if (!trimmed) {
-                        const value = await readValue(model.providerID, model.id);
-                        throw new Error(
-                            `Minimum discount for ${modelLabel(model)} is ${value > 0 ? formatSetting(value) : "off"}. Usage: /surplus-min <0-100>.`,
-                        );
+                        await openDiscountForm(sessionID, model);
+                        return;
                     }
                     const value = parse_command_value(trimmed);
                     if (value === undefined) {
@@ -167,5 +237,10 @@ export default Plugin.define({
             },
             { providerID: "llm-budget" },
         );
+
+        return () => {
+            eventController.abort();
+            pendingForms.clear();
+        };
     },
 });

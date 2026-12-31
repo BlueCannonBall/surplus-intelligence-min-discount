@@ -1,6 +1,6 @@
 id = "surplus-intelligence-min-discount"
 name = "Surplus Intelligence Minimum Discount"
-version = "1.2.1"
+version = "1.3.0"
 contract = "1.22"
 description = "Set the Surplus Intelligence minimum discount per model."
 entry = "init.js"
